@@ -1,0 +1,130 @@
+// Dans Log Analytics, sélectionner une plage définie dans la requête.
+let DebutLocal = datetime(2026-11-09);
+let Fuseau = "Europe/Paris";
+let FinUtc = now();
+let DebutUtc = datetime_local_to_utc(DebutLocal, Fuseau);
+let FinLocale = datetime_utc_to_local(FinUtc, Fuseau);
+let Lundi = (DateLocale:datetime) { startofweek(DateLocale - 1d) + 1d };
+let Evenements = materialize(
+    ContainerAppConsoleLogs
+    | where TimeGenerated >= DebutUtc and TimeGenerated < FinUtc
+    | where ContainerAppName == "app-optiroute"
+    | extend e = parse_json(Log)
+    | where tostring(e.schema) == "opti_route.usage.v1"
+    | extend Horodatage = todatetime(e.timestamp), EventId = tostring(e.event_id)
+    | where Horodatage >= DebutUtc and Horodatage < FinUtc and isnotempty(EventId)
+    | project EventId, Horodatage, Evenement = tostring(e.event),
+        Methode = tostring(e.auth_method), TenantEntra = tolower(tostring(e.tenant_id)),
+        ObjectId = tolower(tostring(e.user_id)), Succes = tobool(e.success),
+        Service = tostring(e.service), Operation = tostring(e.operation),
+        DureeMs = todouble(e.duration_ms), Retries = tolong(e.retry_count)
+    | summarize take_any(*) by EventId
+    | extend DateLocale = datetime_utc_to_local(Horodatage, Fuseau)
+    | extend Semaine = Lundi(DateLocale)
+);
+let TracesParSemaine =
+    Evenements
+    | summarize EvenementsObserves = count(), PremiereTrace = min(DateLocale),
+        DerniereTrace = max(DateLocale) by Semaine;
+let PremiereTraceRapport = toscalar(TracesParSemaine | summarize min(PremiereTrace));
+let ActiviteParCompte =
+    Evenements
+    | where Methode == "entra" and isnotempty(TenantEntra) and isnotempty(ObjectId)
+    | where Evenement in ("session_started", "route_calculated", "route_recalculated", "pdf_download_requested")
+    | summarize Sessions = countif(Evenement == "session_started"),
+        CalculsReussis = countif(Evenement == "route_calculated" and Succes == true),
+        CalculsEchoues = countif(Evenement == "route_calculated" and Succes == false),
+        RecalculsReussis = countif(Evenement == "route_recalculated" and Succes == true),
+        RecalculsEchoues = countif(Evenement == "route_recalculated" and Succes == false),
+        DemandesPdf = countif(Evenement == "pdf_download_requested")
+        by Semaine, TenantEntra, ObjectId;
+let ActiviteParSemaine =
+    ActiviteParCompte
+    | summarize ComptesActifs = countif(CalculsReussis > 0),
+        ComptesAvecSession = countif(Sessions > 0), Sessions = sum(Sessions),
+        CalculsReussis = sum(CalculsReussis), CalculsEchoues = sum(CalculsEchoues),
+        RecalculsReussis = sum(RecalculsReussis), RecalculsEchoues = sum(RecalculsEchoues),
+        DemandesPdf = sum(DemandesPdf) by Semaine;
+let KpiPourSemaineAvecTraces = (Valeur:long, NbTraces:long) {
+    iff(isnull(NbTraces), long(null), coalesce(Valeur, long(0)))
+};
+let KpiHebdomadaires =
+    range Semaine from Lundi(DebutLocal) to Lundi(FinLocale) step 7d
+    | where Semaine < FinLocale
+    | join kind=leftouter TracesParSemaine on Semaine
+    | join kind=leftouter ActiviteParSemaine on Semaine
+    | extend DebutPeriode = max_of(Semaine, DebutLocal), FinPeriode = min_of(Semaine + 7d, FinLocale),
+        SemaineEnCours = Semaine + 7d > datetime_utc_to_local(now(), Fuseau),
+        SemainePartielle = Semaine < DebutLocal or Semaine + 7d > FinLocale,
+        EtatDesTraces = case(isnull(EvenementsObserves), "Aucun événement accessible",
+            PremiereTrace == PremiereTraceRapport, "Première semaine avec traces", "Événements observés")
+    | extend ComptesActifs = KpiPourSemaineAvecTraces(ComptesActifs, EvenementsObserves),
+        ComptesAvecSession = KpiPourSemaineAvecTraces(ComptesAvecSession, EvenementsObserves),
+        Sessions = KpiPourSemaineAvecTraces(Sessions, EvenementsObserves),
+        CalculsReussis = KpiPourSemaineAvecTraces(CalculsReussis, EvenementsObserves),
+        CalculsEchoues = KpiPourSemaineAvecTraces(CalculsEchoues, EvenementsObserves),
+        RecalculsReussis = KpiPourSemaineAvecTraces(RecalculsReussis, EvenementsObserves),
+        RecalculsEchoues = KpiPourSemaineAvecTraces(RecalculsEchoues, EvenementsObserves),
+        DemandesPdf = KpiPourSemaineAvecTraces(DemandesPdf, EvenementsObserves)
+    | extend TentativesCalcul = CalculsReussis + CalculsEchoues
+    | extend TauxReussiteCalculPct = iff(TentativesCalcul > 0,
+        round(100.0 * CalculsReussis / TentativesCalcul, 1), real(null))
+    | order by Semaine asc
+    | project Semaine = format_datetime(Semaine, "yyyy-MM-dd"),
+        DebutInclusParis = format_datetime(DebutPeriode, "yyyy-MM-dd HH:mm:ss"),
+        FinExclueParis = format_datetime(FinPeriode, "yyyy-MM-dd HH:mm:ss"), SemaineEnCours, SemainePartielle,
+        EtatDesTraces, EvenementsObserves,
+        PremiereTraceParis = format_datetime(PremiereTrace, "yyyy-MM-dd HH:mm:ss"),
+        DerniereTraceParis = format_datetime(DerniereTrace, "yyyy-MM-dd HH:mm:ss"),
+        ComptesActifs, ComptesAvecSession, Sessions, TentativesCalcul,
+        CalculsReussis, CalculsEchoues, TauxReussiteCalculPct,
+        RecalculsReussis, RecalculsEchoues, DemandesPdf;
+let KpiPeriode =
+    ActiviteParCompte
+    | summarize Sessions = sum(Sessions), CalculsReussis = sum(CalculsReussis),
+        CalculsEchoues = sum(CalculsEchoues), RecalculsReussis = sum(RecalculsReussis),
+        RecalculsEchoues = sum(RecalculsEchoues), DemandesPdf = sum(DemandesPdf),
+        SemainesActives = countif(CalculsReussis > 0) by TenantEntra, ObjectId
+    | extend TentativesCalcul = CalculsReussis + CalculsEchoues
+    | summarize ComptesAvecSession = countif(Sessions > 0),
+        ComptesAvecTentative = countif(TentativesCalcul > 0),
+        ComptesSansTentative = countif(Sessions > 0 and TentativesCalcul == 0),
+        ComptesActifs = countif(CalculsReussis > 0), ComptesActifsPlusieursSemaines = countif(SemainesActives > 1),
+        ComptesAvecPdf = countif(DemandesPdf > 0), Sessions = sum(Sessions),
+        TentativesCalcul = sum(TentativesCalcul), CalculsReussis = sum(CalculsReussis),
+        CalculsEchoues = sum(CalculsEchoues), RecalculsReussis = sum(RecalculsReussis),
+        RecalculsEchoues = sum(RecalculsEchoues), DemandesPdf = sum(DemandesPdf)
+    | extend EvenementsObserves = toscalar(TracesParSemaine | summarize sum(EvenementsObserves))
+    | where EvenementsObserves > 0
+    | extend TauxReussiteCalculPct = iff(TentativesCalcul > 0,
+        round(100.0 * CalculsReussis / TentativesCalcul, 1), real(null))
+    | project DebutInclusParis = format_datetime(DebutLocal, "yyyy-MM-dd HH:mm:ss"),
+        FinExclueParis = format_datetime(FinLocale, "yyyy-MM-dd HH:mm:ss"),
+        PremiereTraceParis = format_datetime(PremiereTraceRapport, "yyyy-MM-dd HH:mm:ss"),
+        DerniereTraceParis = format_datetime(toscalar(TracesParSemaine | summarize max(DerniereTrace)), "yyyy-MM-dd HH:mm:ss"),
+        EvenementsObserves, ComptesAvecSession, ComptesAvecTentative, ComptesSansTentative,
+        ComptesActifs, ComptesActifsPlusieursSemaines, ComptesAvecPdf, Sessions, TentativesCalcul,
+        CalculsReussis, CalculsEchoues, TauxReussiteCalculPct, RecalculsReussis, RecalculsEchoues, DemandesPdf;
+let ComptesActifsParSemaine =
+    ActiviteParCompte
+    | where CalculsReussis > 0
+    | project Semaine = format_datetime(Semaine, "yyyy-MM-dd"), TenantEntra, ObjectId
+    | order by Semaine asc, TenantEntra asc, ObjectId asc;
+let UsageParCompteParSemaine =
+    ActiviteParCompte
+    | project Semaine = format_datetime(Semaine, "yyyy-MM-dd"), TenantEntra, ObjectId,
+        Sessions, TentativesCalcul = CalculsReussis + CalculsEchoues, CalculsReussis, CalculsEchoues,
+        RecalculsReussis, RecalculsEchoues, DemandesPdf
+    | order by Semaine asc, TenantEntra asc, ObjectId asc;
+let AppelsApiParSemaine =
+    Evenements
+    | where Evenement == "api_call" and Service in ("azure_maps", "ign")
+    | summarize Appels = count(), Erreurs = countif(Succes == false),
+        DureeMoyenneMs = avg(DureeMs), P95Ms = percentile(DureeMs, 95),
+        RetriesObserves = sum(Retries) by Semaine, Service, Operation
+    | extend DureeMoyenneMs = round(DureeMoyenneMs, 1), TauxErreurPct = round(100.0 * Erreurs / Appels, 1)
+    | order by Semaine asc, Service asc, Operation asc
+    | extend Semaine = format_datetime(Semaine, "yyyy-MM-dd");
+// Pour un autre export, remplacer uniquement la dernière ligne par KpiPeriode, ComptesActifsParSemaine,
+// UsageParCompteParSemaine ou AppelsApiParSemaine.
+KpiHebdomadaires
